@@ -2,8 +2,6 @@ streamlit==1.67.0
 google-genai==3.6.1
 google-auth==2.63.1
 google-cloud-modelarmor==0.7.5
-openai==3.57.0
-anthropic[vertex]==2.12.0
 python-docx==1.2.0
 pypdf==7.1.1
 cryptography==50.0.2

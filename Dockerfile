@@ -17,7 +17,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /usr/src/app
 
 COPY --from=builder /install /usr/local
-COPY core.py cloudrun_app.py ./
+COPY core.py cloudrun_app.py sample_prompts.toml ./
 
 RUN useradd --create-home --uid 10001 appuser
 USER appuser

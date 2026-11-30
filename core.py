@@ -4,30 +4,27 @@ The two entry points (cloudrun_app.py and streamlit_app.py) differ only in how
 they obtain Google Cloud credentials; everything else lives here.
 """
 
-import hashlib
 import io
 import os
 import re
+import tomllib
 from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable, Optional
 
 import streamlit as st
-from anthropic import AnthropicVertex
 from docx import Document
 from google import genai
 from google.auth.credentials import Credentials
 from google.cloud import modelarmor_v1
-from openai import OpenAI
 from pypdf import PdfReader
 
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
-MODEL_OPTIONS = [
-    {"name": "gemini-3.8-flash", "display_name": "Gemini 3.8 Flash", "provider": "Google", "location": "global"},
-    {"name": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5", "provider": "Anthropic", "location": "global"},
-    {"name": "gpt-5.6-luna", "display_name": "GPT-5.6 Luna", "provider": "OpenAI"},
-]
-CLAUDE_MAX_TOKENS = 1024
+GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_DISPLAY_NAME = "Gemini 3.8 Flash"
+GEMINI_LOCATION = "global"
 
 # Model Armor templates are regional; sanitize calls must target the template's region.
 # Defaults to us-central1, which supports every filter this demo offers (asia-southeast1,
@@ -62,6 +59,17 @@ FILE_TYPES = {
 _MATCH = modelarmor_v1.FilterMatchState.MATCH_FOUND
 _NO_MATCH = modelarmor_v1.FilterMatchState.NO_MATCH_FOUND
 _SKIPPED = modelarmor_v1.FilterExecutionState.EXECUTION_SKIPPED
+
+_LIKELIHOOD_LABELS = {
+    modelarmor_v1.SdpFindingLikelihood.VERY_UNLIKELY: "very unlikely",
+    modelarmor_v1.SdpFindingLikelihood.UNLIKELY: "unlikely",
+    modelarmor_v1.SdpFindingLikelihood.POSSIBLE: "possible",
+    modelarmor_v1.SdpFindingLikelihood.LIKELY: "likely",
+    modelarmor_v1.SdpFindingLikelihood.VERY_LIKELY: "very likely",
+}
+
+# Optional, editable list of one-click prompts shown in the sidebar.
+SAMPLE_PROMPTS_FILE = Path(__file__).with_name("sample_prompts.toml")
 
 RAI_FILTER_TYPES = {
     "sexually_explicit": "Sexually Explicit",
@@ -103,25 +111,14 @@ def _cached_client(slot: str, key: tuple, factory: Callable):
     return client
 
 
-def _gemini_client(auth: GoogleAuth, location: str) -> genai.Client:
+def _gemini_client(auth: GoogleAuth) -> genai.Client:
     return _cached_client(
         "google",
-        (auth.cache_key, auth.project_id, location),
-        lambda: genai.Client(enterprise=True, credentials=auth.credentials, project=auth.project_id, location=location),
+        (auth.cache_key, auth.project_id),
+        lambda: genai.Client(
+            enterprise=True, credentials=auth.credentials, project=auth.project_id, location=GEMINI_LOCATION
+        ),
     )
-
-
-def _anthropic_client(auth: GoogleAuth, region: str) -> AnthropicVertex:
-    return _cached_client(
-        "anthropic",
-        (auth.cache_key, auth.project_id, region),
-        lambda: AnthropicVertex(project_id=auth.project_id, region=region, credentials=auth.credentials),
-    )
-
-
-def _openai_client(api_key: str) -> OpenAI:
-    key_hash = hashlib.sha256(api_key.encode()).hexdigest()
-    return _cached_client("openai", (key_hash,), lambda: OpenAI(api_key=api_key))
 
 
 def _model_armor_client(auth: GoogleAuth, location: str) -> modelarmor_v1.ModelArmorClient:
@@ -139,15 +136,6 @@ def _model_armor_client(auth: GoogleAuth, location: str) -> modelarmor_v1.ModelA
 # ---------------------------------------------------------------------------
 # Sidebar helpers
 # ---------------------------------------------------------------------------
-
-def _openai_api_key() -> str:
-    # Never send a server-side key to the browser: if one is configured, use it
-    # without rendering an input for it.
-    env_key = os.getenv("OPENAI_API_KEY", "")
-    if env_key:
-        return env_key
-    return st.text_input("**OpenAI API key**", type="password")
-
 
 def _model_armor_location() -> str:
     location = os.getenv("GOOGLE_CLOUD_LOCATION", "").strip() or DEFAULT_MODEL_ARMOR_LOCATION
@@ -220,17 +208,18 @@ def _summarise(sanitization_result) -> tuple[str, Optional[str]]:
     """Return (markdown summary of all filters, de-identified text if any)."""
     found = _filter_results(sanitization_result)
 
-    sdp_result, deid_text = None, None
+    sdp_result, sdp_details, deid_text = None, "", None
     sdp = found.get("sdp_filter_result")
     if sdp is not None:
         sdp_kind = modelarmor_v1.SdpFilterResult.pb(sdp).WhichOneof("result")
         if sdp_kind:
             sdp_result = getattr(sdp, sdp_kind)
+            sdp_details = _sdp_details(sdp_kind, sdp_result)
             if sdp_kind == "deidentify_result" and sdp_result.match_state == _MATCH:
                 deid_text = sdp_result.data.text or None
 
     lines = [
-        f"- **Sensitive Data Protection**: {_state_label(sdp_result)}",
+        f"- **Sensitive Data Protection**: {_state_label(sdp_result)}{sdp_details}",
         f"- **Prompt Injection and Jailbreak**: {_state_label(found.get('pi_and_jailbreak_filter_result'))}",
         f"- **Malicious URIs**: {_state_label(found.get('malicious_uri_filter_result'))}",
         f"- **CSAM**: {_state_label(found.get('csam_filter_filter_result'))}",
@@ -245,6 +234,57 @@ def _summarise(sanitization_result) -> tuple[str, Optional[str]]:
         lines.append(f"    - **{label}**: {_state_label(rai_types.get(key))}")
 
     return "\n".join(lines), deid_text
+
+
+def _info_type(name: str) -> str:
+    return f"`{name.replace('`', '')}`"
+
+
+def _sdp_details(sdp_kind: str, sdp_result) -> str:
+    """Name the data types behind a Sensitive Data Protection match, e.g. `EMAIL_ADDRESS` (likely)."""
+    if sdp_result.match_state != _MATCH:
+        return ""
+
+    if sdp_kind == "deidentify_result":
+        names = list(dict.fromkeys(name for name in sdp_result.info_types if name))
+        return f" — redacted {', '.join(_info_type(n) for n in names)}" if names else ""
+
+    if sdp_kind == "inspect_result":
+        # Keep each data type once, at its highest likelihood, in the order first found.
+        best = {}
+        for finding in sdp_result.findings:
+            if finding.info_type and finding.likelihood > best.get(finding.info_type, -1):
+                best[finding.info_type] = finding.likelihood
+        parts = []
+        for name, likelihood in best.items():
+            label = _LIKELIHOOD_LABELS.get(likelihood)
+            parts.append(f"{_info_type(name)} ({label})" if label else _info_type(name))
+        if parts and sdp_result.findings_truncated:
+            parts.append("…")
+        return f" — {', '.join(parts)}" if parts else ""
+
+    return ""
+
+
+def _sample_prompts() -> list[dict]:
+    """Read sample prompts from sample_prompts.toml; returns [] if the file is absent."""
+    try:
+        with SAMPLE_PROMPTS_FILE.open("rb") as f:
+            data = tomllib.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, tomllib.TOMLDecodeError):
+        st.warning(f"Could not read {SAMPLE_PROMPTS_FILE.name}.")
+        return []
+
+    prompts = []
+    for item in data.get("prompts", []):
+        if not isinstance(item, dict):
+            continue
+        label, text = item.get("label"), item.get("text")
+        if isinstance(label, str) and isinstance(text, str) and label.strip() and text.strip():
+            prompts.append({"label": label.strip(), "text": text.strip()})
+    return prompts
 
 
 def _is_match(response) -> bool:
@@ -290,39 +330,16 @@ def _render_findings(heading: str, flagged: list) -> str:
 # Model calls
 # ---------------------------------------------------------------------------
 
-def _generate(model: dict, auth: GoogleAuth, openai_key: str, prompt: str) -> str:
-    provider = model["provider"]
-
-    if provider == "Google":
-        response = _gemini_client(auth, model["location"]).models.generate_content(model=model["name"], contents=prompt)
-        if response.text:
-            return response.text
-        reason = None
-        if response.prompt_feedback and response.prompt_feedback.block_reason:
-            reason = response.prompt_feedback.block_reason
-        elif response.candidates:
-            reason = response.candidates[0].finish_reason
-        return f"_The model returned no text (reason: {reason or 'unknown'})._"
-
-    if provider == "Anthropic":
-        response = _anthropic_client(auth, model["location"]).messages.create(
-            model=model["name"],
-            max_tokens=CLAUDE_MAX_TOKENS,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        text = "".join(block.text for block in response.content if block.type == "text")
-        return text or f"_The model returned no text (stop reason: {response.stop_reason})._"
-
-    response = _openai_client(openai_key).chat.completions.create(
-        model=model["name"],
-        messages=[{"role": "user", "content": prompt}],
-    )
-    message = response.choices[0].message
-    if message.content:
-        return message.content
-    if message.refusal:
-        return f"_The model refused: {message.refusal}_"
-    return f"_The model returned no text (finish reason: {response.choices[0].finish_reason})._"
+def _generate(auth: GoogleAuth, prompt: str) -> str:
+    response = _gemini_client(auth).models.generate_content(model=GEMINI_MODEL, contents=prompt)
+    if response.text:
+        return response.text
+    reason = None
+    if response.prompt_feedback and response.prompt_feedback.block_reason:
+        reason = response.prompt_feedback.block_reason
+    elif response.candidates:
+        reason = response.candidates[0].finish_reason
+    return f"_The model returned no text (reason: {reason or 'unknown'})._"
 
 
 # ---------------------------------------------------------------------------
@@ -348,8 +365,7 @@ def run(auth_ui: Callable[[], GoogleAuth]) -> None:
     with st.sidebar:
         st.title("🛡️ Model Armor Demo")
         with st.expander("**⚙️ Model Settings**", expanded=False):
-            model = st.selectbox("**Model**", options=MODEL_OPTIONS, format_func=lambda m: m["display_name"])
-            openai_key = _openai_api_key() if model["provider"] == "OpenAI" else ""
+            st.text_input("**Model**", value=GEMINI_DISPLAY_NAME, disabled=True)
 
         with st.expander("**⚙️ Model Armor Settings**", expanded=True):
             with st.expander("**Project Settings**", expanded=False):
@@ -368,6 +384,14 @@ def run(auth_ui: Callable[[], GoogleAuth]) -> None:
                     template_id = _template_id(detection_type, confidence_level)
                 sanitize_response = st.checkbox("Sanitize model response?", help=f"Uses the `{RESPONSE_TEMPLATE_ID}` template")
 
+        sample_text = None
+        samples = _sample_prompts()
+        if samples:
+            with st.expander("**Sample Prompts**", expanded=False):
+                for i, sample in enumerate(samples):
+                    if st.button(sample["label"], key=f"sample_prompt_{i}", help=sample["text"], width="stretch"):
+                        sample_text = sample["text"]
+
     for message in st.session_state.messages:
         with _chat_message(message["role"]):
             st.markdown(message["content"])
@@ -378,16 +402,15 @@ def run(auth_ui: Callable[[], GoogleAuth]) -> None:
         file_type=list(FILE_TYPES),
         max_upload_size=MAX_UPLOAD_MB,
     )
+    if sample_text:
+        # A sample prompt is handled exactly like a typed message.
+        prompt = SimpleNamespace(text=sample_text, files=[])
     if not prompt:
         return
 
     # Validate configuration before doing anything
-    needs_google = model["provider"] in ("Google", "Anthropic") or sanitize_request or sanitize_response
-    if needs_google and auth.problem:
+    if auth.problem:
         st.error(auth.problem)
-        st.stop()
-    if model["provider"] == "OpenAI" and not openai_key:
-        st.error("Please provide the OpenAI API key.")
         st.stop()
 
     prompt_text = prompt.text or ""
@@ -448,7 +471,7 @@ def run(auth_ui: Callable[[], GoogleAuth]) -> None:
     # Model response
     try:
         with st.spinner("Generating response..."):
-            model_response = _generate(model, auth, openai_key, full_prompt)
+            model_response = _generate(auth, full_prompt)
     except Exception as e:
         error_text = f"Error generating LLM response: {e}"
         with st.chat_message("assistant"):
