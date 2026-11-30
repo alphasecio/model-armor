@@ -52,9 +52,9 @@ A Streamlit chatbot for testing Google Cloud Model Armor LLM safety and security
 
 5. Prepare Model Armor templates in your Google Cloud project, in the Model Armor location (`us-central1` unless overridden). You'll need the `Model Armor` role to do this.
 
-    - "All - high only": `ma-all-high`
+    - "All - high only": `ma-all-high` (also used for response sanitization)
     - "All - medium and above": `ma-all-med`
-    - "All - low and above": `ma-all-low` (also used for response sanitization)
+    - "All - low and above": `ma-all-low`
     - "Prompt injection and jailbreak - high only": `ma-pijb-high`
     - "Prompt injection and jailbreak - medium and above": `ma-pijb-med`
     - "Prompt injection and jailbreak - low and above": `ma-pijb-low`

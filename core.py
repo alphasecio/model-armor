@@ -44,7 +44,7 @@ DETECTION_TYPES = {
 }
 CONFIDENCE_LEVELS = {"High only": "high", "Medium and above": "med", "Low and above": "low"}
 DEID_TEMPLATE_ID = "ma-sdp-deid"
-RESPONSE_TEMPLATE_ID = "ma-all-low"
+RESPONSE_TEMPLATE_ID = "ma-all-high"
 
 MAX_UPLOAD_MB = 10
 _BYTE_ITEM_TYPE = modelarmor_v1.ByteDataItem.ByteItemType
