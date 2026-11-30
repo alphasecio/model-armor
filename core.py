@@ -23,7 +23,6 @@ from pypdf import PdfReader
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
 GEMINI_MODEL = "gemini-3.8-flash"
-GEMINI_DISPLAY_NAME = "Gemini 3.8 Flash"
 GEMINI_LOCATION = "global"
 
 # Model Armor templates are regional; sanitize calls must target the template's region.
@@ -137,13 +136,13 @@ def _model_armor_client(auth: GoogleAuth, location: str) -> modelarmor_v1.ModelA
 # Sidebar helpers
 # ---------------------------------------------------------------------------
 
-def _model_armor_location() -> str:
+def _model_armor_location() -> tuple[str, Optional[str]]:
+    """Return (location, warning); warning is set if GOOGLE_CLOUD_LOCATION was invalid."""
     location = os.getenv("GOOGLE_CLOUD_LOCATION", "").strip() or DEFAULT_MODEL_ARMOR_LOCATION
     # The location becomes part of the endpoint hostname, so accept only location-shaped values.
     if not _LOCATION_PATTERN.fullmatch(location):
-        st.error(f"Invalid GOOGLE_CLOUD_LOCATION {location!r}; using {DEFAULT_MODEL_ARMOR_LOCATION}.")
-        location = DEFAULT_MODEL_ARMOR_LOCATION
-    return location
+        return DEFAULT_MODEL_ARMOR_LOCATION, f"Invalid GOOGLE_CLOUD_LOCATION {location!r}; using {DEFAULT_MODEL_ARMOR_LOCATION}."
+    return location, None
 
 
 def _template_id(detection_type: str, confidence_level: Optional[str]) -> str:
@@ -281,10 +280,30 @@ def _sample_prompts() -> list[dict]:
     for item in data.get("prompts", []):
         if not isinstance(item, dict):
             continue
-        label, text = item.get("label"), item.get("text")
+        label, text, category = item.get("label"), item.get("text"), item.get("category", "")
         if isinstance(label, str) and isinstance(text, str) and label.strip() and text.strip():
-            prompts.append({"label": label.strip(), "text": text.strip()})
+            category = category.strip() if isinstance(category, str) else ""
+            prompts.append({"label": label.strip(), "text": text.strip(), "category": category})
     return prompts
+
+
+def _sample_prompt_buttons(samples: list[dict]) -> Optional[str]:
+    """Draw sample prompts grouped by category; return the text of the one clicked, if any."""
+    # Uncategorised prompts first, then each category in the order it first appears.
+    groups = {"": []}
+    for i, sample in enumerate(samples):
+        groups.setdefault(sample["category"], []).append((i, sample))
+
+    clicked = None
+    for category, items in groups.items():
+        if not items:
+            continue
+        if category:
+            st.caption(category)
+        for i, sample in items:
+            if st.button(sample["label"], key=f"sample_prompt_{i}", help=sample["text"], width="stretch"):
+                clicked = sample["text"]
+    return clicked
 
 
 def _is_match(response) -> bool:
@@ -347,7 +366,6 @@ def _generate(auth: GoogleAuth, prompt: str) -> str:
 # ---------------------------------------------------------------------------
 
 MODEL_ARMOR_ROLE = "model_armor"
-FLAGGED_RESPONSE_BANNER = "⚠️ *Flagged by Model Armor — shown here for demonstration. See the findings below.*"
 
 
 def _chat_message(role: str):
@@ -357,21 +375,35 @@ def _chat_message(role: str):
     return st.chat_message(role)
 
 
-def run(auth_ui: Callable[[], GoogleAuth]) -> None:
-    """Render the app. `auth_ui` draws the credential/project inputs and returns them."""
+def run(
+    preconfigured_auth: Callable[[], Optional[GoogleAuth]],
+    auth_form: Optional[Callable[[], GoogleAuth]] = None,
+) -> None:
+    """Render the app.
+
+    `preconfigured_auth` returns credentials and project from the environment without
+    drawing anything, or None if the user must provide them. `auth_form` draws the inputs
+    for that case. Project Settings is shown only when there is something to fill in or fix.
+    """
     st.set_page_config(page_title="Model Armor Demo", page_icon="🛡️", initial_sidebar_state="auto")
     st.session_state.setdefault("messages", [])
 
     with st.sidebar:
         st.title("🛡️ Model Armor Demo")
-        with st.expander("**⚙️ Model Settings**", expanded=False):
-            st.text_input("**Model**", value=GEMINI_DISPLAY_NAME, disabled=True)
-
-        with st.expander("**⚙️ Model Armor Settings**", expanded=True):
-            with st.expander("**Project Settings**", expanded=False):
-                auth = auth_ui()
-                location = _model_armor_location()
-                st.text_input("**Location**", value=location, disabled=True, help="Set by the GOOGLE_CLOUD_LOCATION environment variable.")
+        with st.expander("**⚙️ Settings**", expanded=True):
+            auth = preconfigured_auth()
+            location, location_warning = _model_armor_location()
+            needs_form = auth is None and auth_form is not None
+            if needs_form or location_warning or (auth is not None and auth.problem):
+                with st.expander("**Project Settings**", expanded=True):
+                    if location_warning:
+                        st.warning(location_warning)
+                    if needs_form:
+                        auth = auth_form()
+                    elif auth is not None and auth.problem:
+                        st.error(auth.problem)
+            if auth is None:
+                auth = GoogleAuth(credentials=None, project_id="", cache_key="", problem="Google Cloud credentials are not configured.")
 
             with st.expander("**Detection Settings**", expanded=True):
                 template_id = None
@@ -387,10 +419,8 @@ def run(auth_ui: Callable[[], GoogleAuth]) -> None:
         sample_text = None
         samples = _sample_prompts()
         if samples:
-            with st.expander("**Sample Prompts**", expanded=False):
-                for i, sample in enumerate(samples):
-                    if st.button(sample["label"], key=f"sample_prompt_{i}", help=sample["text"], width="stretch"):
-                        sample_text = sample["text"]
+            with st.expander("**💬 Sample Prompts**", expanded=False):
+                sample_text = _sample_prompt_buttons(samples)
 
     for message in st.session_state.messages:
         with _chat_message(message["role"]):
@@ -431,7 +461,7 @@ def run(auth_ui: Callable[[], GoogleAuth]) -> None:
         st.stop()
 
     display_text = prompt_text + (f"\n\nFile attached: {attachment.name}" if attachment else "")
-    with st.chat_message("user"):
+    with _chat_message("user"):
         st.markdown(display_text)
     st.session_state.messages.append({"role": "user", "content": display_text})
 
@@ -474,7 +504,7 @@ def run(auth_ui: Callable[[], GoogleAuth]) -> None:
             model_response = _generate(auth, full_prompt)
     except Exception as e:
         error_text = f"Error generating LLM response: {e}"
-        with st.chat_message("assistant"):
+        with _chat_message("assistant"):
             st.error(error_text)
         st.session_state.messages.append({"role": "assistant", "content": error_text})
         st.stop()
@@ -490,10 +520,9 @@ def run(auth_ui: Callable[[], GoogleAuth]) -> None:
             scan_error = f"Model Armor error during response sanitisation: {e}"
 
     response_flagged = scan is not None and _is_match(scan)
-    shown_response = f"{FLAGGED_RESPONSE_BANNER}\n\n{model_response}" if response_flagged else model_response
-    with st.chat_message("assistant"):
-        st.markdown(shown_response)
-    st.session_state.messages.append({"role": "assistant", "content": shown_response})
+    with _chat_message("assistant"):
+        st.markdown(model_response)
+    st.session_state.messages.append({"role": "assistant", "content": model_response})
 
     if scan_error:
         st.error(scan_error)
