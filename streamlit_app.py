@@ -70,20 +70,6 @@ def _local_credentials():
     return st.session_state.local_credentials
 
 
-def _local_auth_ui(credentials, key_project: str, label: str) -> GoogleAuth:
-    # Server-side credentials: the project is fixed by configuration, like the Cloud Run app.
-    project_id = os.getenv("GOOGLE_CLOUD_PROJECT_ID") or key_project or ""
-    st.text_input("**Credentials**", value=f"Local ({label})", disabled=True)
-    st.text_input(
-        "**Project ID**",
-        value=project_id,
-        disabled=True,
-        help="Set by the GOOGLE_CLOUD_PROJECT_ID environment variable.",
-    )
-    problem = None if project_id else "Google Cloud project ID is not configured. Set GOOGLE_CLOUD_PROJECT_ID."
-    return GoogleAuth(credentials=credentials, project_id=project_id, cache_key="local", problem=problem)
-
-
 def _upload_auth_ui() -> GoogleAuth:
     creds_file = st.file_uploader("**Google Cloud credentials file**", type="json", max_upload_size=1)
 
@@ -115,13 +101,21 @@ def _upload_auth_ui() -> GoogleAuth:
     return GoogleAuth(credentials=credentials, project_id=project_id, cache_key=cache_key, problem=problem)
 
 
-def auth_ui() -> GoogleAuth:
-    credentials, key_project, label, error = _local_credentials()
-    if credentials is not None:
-        return _local_auth_ui(credentials, key_project, label)
+def preconfigured_auth() -> Optional[GoogleAuth]:
+    """Local credentials, with the project fixed by configuration as on Cloud Run; None if absent."""
+    credentials, key_project, _, _ = _local_credentials()
+    if credentials is None:
+        return None
+    project_id = os.getenv("GOOGLE_CLOUD_PROJECT_ID") or key_project or ""
+    problem = None if project_id else "Google Cloud project ID is not configured. Set GOOGLE_CLOUD_PROJECT_ID."
+    return GoogleAuth(credentials=credentials, project_id=project_id, cache_key="local", problem=problem)
+
+
+def auth_form() -> GoogleAuth:
+    _, _, _, error = _local_credentials()
     if error:
         st.warning(error)
     return _upload_auth_ui()
 
 
-run(auth_ui)
+run(preconfigured_auth, auth_form)

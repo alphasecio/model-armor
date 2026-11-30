@@ -24,15 +24,9 @@ def _application_default_credentials():
     return st.session_state.adc
 
 
-def auth_ui() -> GoogleAuth:
+def preconfigured_auth() -> GoogleAuth:
     credentials, adc_project = _application_default_credentials()
     project_id = os.getenv("GOOGLE_CLOUD_PROJECT_ID") or adc_project or ""
-    st.text_input(
-        "**Project ID**",
-        value=project_id,
-        disabled=True,
-        help="Set by the GOOGLE_CLOUD_PROJECT_ID environment variable.",
-    )
 
     problem = None
     if credentials is None:
@@ -42,4 +36,4 @@ def auth_ui() -> GoogleAuth:
     return GoogleAuth(credentials=credentials, project_id=project_id, cache_key="adc", problem=problem)
 
 
-run(auth_ui)
+run(preconfigured_auth)
