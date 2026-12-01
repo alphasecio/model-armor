@@ -3,5 +3,5 @@ google-genai==3.6.1
 google-auth==2.63.1
 google-cloud-modelarmor==0.7.5
 python-docx==1.2.0
-pypdf==7.1.1
+pypdf==7.2.0
 cryptography==50.0.2
